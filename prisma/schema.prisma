@@ -1,0 +1,180 @@
+// =====================================================================
+// CONFIGURATION
+// =====================================================================
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =====================================================================
+// ENUMERATIONS (Listes fixes pour garantir la qualité des données)
+// =====================================================================
+enum RoleUtilisateur {
+  EMPLOYEE // Utilisateur final (crée des tickets)
+  TECHNICIAN // Technicien IT (résout les tickets)
+  PARK_RESPONSIBLE // Responsable (Supervise et gère le stock)
+  MANAGER // Manager (Vue analytique et KPIs)
+  ADMINISTRATOR // Accès total au système
+}
+
+enum StatutTicket {
+  NOUVEAU
+  EN_COURS
+  EN_ATTENTE_INFO
+  ESCALADE
+  RESOLU
+  FERME
+}
+
+enum Priorite {
+  BASSE
+  MOYENNE
+  HAUTE
+  CRITIQUE
+}
+
+enum EtatEquipement {
+  EN_SERVICE
+  EN_STOCK
+  EN_REPARATION
+  REFORME // Équipement jeté/détruit
+  PERDU_VOLE
+}
+
+enum TypeEquipement {
+  PC_FIXE
+  SERVEUR
+  ROUTEUR
+  SWITCH
+  IMPRIMANTE_LOCALE
+  IMPRIMANTE_RESEAU
+  AUTRE
+}
+
+// =====================================================================
+// MODÈLES PRINCIPAUX
+// =====================================================================
+
+// 🏢 1. TOPOLOGIE RÉSEAU ET PHYSIQUE
+model Site {
+  idSite       Int      @id @default(autoincrement())
+  nom          String   @unique
+  typeSite     String   @default("Agence") // Siège, Agence, Bureau
+  latitude     Float
+  longitude    Float
+  dateCreation DateTime @default(now())
+
+  // Relations
+  equipements  Equipement[]
+  utilisateurs Utilisateur[]
+}
+
+// 👤 2. GESTION DES UTILISATEURS (RBAC)
+model Utilisateur {
+  idUtilisateur  Int             @id @default(autoincrement())
+  nomComplet     String
+  email          String          @unique
+  motDePasseHash String
+  role           RoleUtilisateur @default(EMPLOYEE)
+  actif          Boolean         @default(true)
+  telephone      String?
+  dateCreation   DateTime        @default(now())
+
+  // Relations
+  siteId          Int?
+  site            Site?          @relation(fields: [siteId], references: [idSite], onDelete: SetNull)
+  equipements     Equipement[] // Matériel assigné à l'employé
+  ticketsCrees    Ticket[]       @relation("DemandeurTicket")
+  ticketsAssignes Ticket[]       @relation("TechnicienAssigne")
+  interventions   Intervention[]
+}
+
+// 💻 3. CMDB (INVENTAIRE DES ACTIFS IT)
+model Equipement {
+  idEquipement   Int            @id @default(autoincrement())
+  codeInventaire String         @unique // Tag physique de l'entreprise (ex: SRM-IT-001)
+  nomReseau      String         @unique // Hostname (ex: DESKTOP-XYZ)
+  type           TypeEquipement
+  marque         String?
+  modele         String?
+  numSerie       String?        @unique // S/N du constructeur (Dell, HP...)
+
+  // Connectivité
+  adresseIP  String?
+  adresseMAC String? @unique
+
+  // Cycle de vie
+  etat         EtatEquipement @default(EN_SERVICE)
+  dateAchat    DateTime?
+  dateGarantie DateTime? // Fin de garantie
+
+  // Relations
+  siteId        Int
+  site          Site           @relation(fields: [siteId], references: [idSite], onDelete: Restrict)
+  utilisateurId Int? // Optionnel (un switch n'a pas d'utilisateur)
+  utilisateur   Utilisateur?   @relation(fields: [utilisateurId], references: [idUtilisateur], onDelete: SetNull)
+  tickets       Ticket[]
+  logs          JournalAudit[] @relation("LogsEquipement")
+}
+
+// 🚨 4. ITSM : GESTION DES INCIDENTS (TICKETS)
+model Ticket {
+  idTicket    Int          @id @default(autoincrement())
+  titre       String
+  description String       @db.Text // Texte long autorisé
+  statut      StatutTicket @default(NOUVEAU)
+  priorite    Priorite     @default(MOYENNE)
+
+  // Horodatage (SLA)
+  dateCreation   DateTime  @default(now())
+  dateMiseAJour  DateTime  @updatedAt
+  dateResolution DateTime? // Rempli quand le ticket passe en RESOLU
+
+  // Relations
+  equipementId Int? // Un ticket peut être lié à une machine spécifique
+  equipement   Equipement? @relation(fields: [equipementId], references: [idEquipement], onDelete: SetNull)
+
+  demandeurId Int
+  demandeur   Utilisateur @relation("DemandeurTicket", fields: [demandeurId], references: [idUtilisateur])
+
+  technicienId Int? // Le technicien qui a pris en charge le ticket
+  technicien   Utilisateur? @relation("TechnicienAssigne", fields: [technicienId], references: [idUtilisateur])
+
+  interventions Intervention[]
+  logs          JournalAudit[] @relation("LogsTicket")
+}
+
+// 🛠️ 5. INTERVENTIONS (COMMENTAIRES & RÉSOLUTIONS)
+model Intervention {
+  idIntervention Int      @id @default(autoincrement())
+  message        String   @db.Text
+  estResolution  Boolean  @default(false) // True si c'est le message qui a résolu le problème
+  dateCreation   DateTime @default(now())
+
+  // Relations
+  ticketId Int
+  ticket   Ticket      @relation(fields: [ticketId], references: [idTicket], onDelete: Cascade)
+  auteurId Int
+  author   Utilisateur @relation(fields: [auteurId], references: [idUtilisateur])
+}
+
+// 🕵️ 6. GESTION DE LA SÉCURITÉ ET TRAÇABILITÉ (AUDIT TRAIL)
+model JournalAudit {
+  idLog         Int      @id @default(autoincrement())
+  action        String // Ex: "CRÉATION", "MODIFICATION_STATUT", "SUPPRESSION"
+  entite        String // Ex: "TICKET", "EQUIPEMENT", "UTILISATEUR"
+  details       String   @db.Text // JSON formaté avec l'ancien et le nouveau statut
+  dateAction    DateTime @default(now())
+  adresseIpUser String? // Traçabilité réseau
+
+  // Relations optionnelles pour lier le log directement à l'objet concerné
+  equipementId Int?
+  equipement   Equipement? @relation("LogsEquipement", fields: [equipementId], references: [idEquipement], onDelete: Cascade)
+
+  ticketId Int?
+  ticket   Ticket? @relation("LogsTicket", fields: [ticketId], references: [idTicket], onDelete: Cascade)
+}
